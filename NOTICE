@@ -1,0 +1,21 @@
+dear_highres
+Copyright 2026 Halla Emilia Ingolfsdottir
+
+This product includes and modifies software originally developed for the
+DEAR project:
+
+    Weakly Supervised Disentangled Generative Causal Representation Learning
+    Xinwei Shen, Furui Liu, Hanze Dong, Qing Lian, Zhitang Chen, Tong Zhang
+    Journal of Machine Learning Research, 2022
+    https://github.com/xwshen51/DEAR
+
+DEAR is licensed under the Apache License, Version 2.0. A copy of the
+License is included in this repository as LICENSE.
+
+Modifications in this repository include (non-exhaustive): resolution-generic
+generator/discriminator construction for 64/96/128 px; a discriminator
+output-shape fix removing an upstream broadcasting bug; explicit, checkpointed,
+collision-free component-seed derivation; Pendulum and satellite/xView dataset
+loaders; local stdout/CSV/JSON run logging in place of the original's
+optional Weights & Biases integration; and a restructured, installable
+package layout.

@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dear-highres"
+version = "0.1.0"
+description = "High-resolution DEAR: disentangled generative causal representation learning at 64/96/128 px"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.9"
+authors = [
+    { name = "Halla Emilia Ingolfsdottir" },
+]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: OS Independent",
+]
+dependencies = [
+    "torch>=2.0",
+    "numpy>=1.24",
+    "pandas>=1.5",
+    "Pillow>=9.0",
+    "matplotlib>=3.5",
+]
+
+[project.optional-dependencies]
+celeba = ["torchvision>=0.15"]
+dev = ["pytest>=7.0"]
+
+[project.urls]
+Homepage = "https://github.com/hallaemilia/dear_high_resolution"
+
+[tool.setuptools.packages.find]
+where = ["src"]
