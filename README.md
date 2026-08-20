@@ -1,4 +1,4 @@
-# DEAR at higher resolutions
+# DEAR at Higher Resolutions
 
 A standalone, installable fork of **DEAR** (Disentangled gEnerative causAl
 Representation learning), extended to train at 64/96/128 px resolutions on
