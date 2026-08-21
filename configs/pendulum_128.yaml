@@ -1,0 +1,30 @@
+dataset: pendulum
+data_dir: data/generated/pendulum_128
+image_size: 128
+factor_names: [angle, light, shadow_length, shadow_position]
+graph:
+  - [0, 0, 1, 1]
+  - [0, 0, 1, 1]
+  - [0, 0, 0, 0]
+  - [0, 0, 0, 0]
+architecture_id: dear-highres-sagan-v2
+latent_dim: 6
+enc_arch: resnet
+dec_dist: implicit
+prior: linscm
+sup_prop: 1
+sup_coef: 5
+sup_type: l2
+batch_size: 64
+num_workers: 4
+n_epochs: 1000
+seed: 51
+seed_mode: derived
+normalize_images: true
+resize_method: bilinear
+resize_antialias: true
+strict_native_resolution: false
+save_model_every: 5
+sample_every_epoch: 1
+print_every: 500
+save_name: pendulum_dear_linscm_res128
