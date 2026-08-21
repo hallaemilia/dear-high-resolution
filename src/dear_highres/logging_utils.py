@@ -14,14 +14,8 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-import matplotlib
-matplotlib.use('Agg')
-import matplotlib.pyplot as plt
 import numpy as np
 import torch
-
-from .checkpoint import default_adjacency, factor_names_for_labels
-
 
 def git_value(*args, start_dir):
     """Run a git command rooted at the repository containing `start_dir`, or None if unavailable."""
@@ -107,30 +101,18 @@ def _write_matrix_csv(path, matrix, names):
             writer.writerow([name, *[float(value) for value in row]])
 
 
-def _save_matrix_heatmap(path, matrix, names, title):
-    fig, ax = plt.subplots(figsize=(4.8, 4.2))
-    vmax = max(1e-6, float(np.max(np.abs(matrix))))
-    image = ax.imshow(matrix, cmap='coolwarm', vmin=-vmax, vmax=vmax)
-    ax.set_xticks(np.arange(len(names)))
-    ax.set_yticks(np.arange(len(names)))
-    ax.set_xticklabels(names, rotation=45, ha='right')
-    ax.set_yticklabels(names)
-    ax.set_title(title)
-    fig.colorbar(image, ax=ax, fraction=0.046, pad=0.04)
-    fig.tight_layout()
-    fig.savefig(path)
-    plt.close(fig)
-
-
-def export_learned_matrices(model, save_dir, epoch, labels, num_label, matrix_threshold, reason='checkpoint'):
-    """Export the SCM's learned adjacency matrix (and its ground-truth comparison, if any).
+def export_learned_matrices(
+    model, save_dir, epoch, factor_names, configured_graph, matrix_threshold,
+    reason='checkpoint',
+):
+    """Export the SCM matrix together with its explicit allowed-edge mask.
 
     Fails if the destination epoch directory already exists: each epoch's
     export is written exactly once.
     """
     matrix_root = Path(save_dir) / 'matrices' / 'epoch_{:04d}'.format(int(epoch))
     matrix_root.mkdir(parents=True, exist_ok=False)
-    names = factor_names_for_labels(labels, num_label)
+    names = [str(name) for name in factor_names]
     metadata = {
         'epoch': int(epoch),
         'reason': reason,
@@ -138,6 +120,7 @@ def export_learned_matrices(model, save_dir, epoch, labels, num_label, matrix_th
         'factor_names': names,
         'created_at': datetime.now().astimezone().isoformat(),
     }
+    model = model.module if isinstance(model, torch.nn.DataParallel) else model
     if not hasattr(model, 'prior') or not hasattr(model.prior, 'A'):
         (matrix_root / 'metadata.json').write_text(json.dumps(metadata, indent=2, sort_keys=True) + '\n')
         return
@@ -150,8 +133,10 @@ def export_learned_matrices(model, save_dir, epoch, labels, num_label, matrix_th
     except np.linalg.LinAlgError:
         inverse_structural = np.full_like(structural, np.nan)
     thresholded = np.where(np.abs(learned) >= matrix_threshold, learned, 0.0)
-    gt = default_adjacency(labels, num_label)
-    gt_np = gt.cpu().numpy() if gt is not None else None
+    allowed_edges = (
+        np.asarray(configured_graph, dtype=np.float32)
+        if configured_graph not in (None, []) else None
+    )
 
     np.save(matrix_root / 'A_learned.npy', learned)
     np.save(matrix_root / 'I_minus_A.npy', structural)
@@ -161,18 +146,11 @@ def export_learned_matrices(model, save_dir, epoch, labels, num_label, matrix_th
     _write_matrix_csv(matrix_root / 'I_minus_A.csv', structural, names)
     _write_matrix_csv(matrix_root / 'I_minus_A_inverse.csv', inverse_structural, names)
     _write_matrix_csv(matrix_root / 'A_thresholded.csv', thresholded, names)
-    _save_matrix_heatmap(matrix_root / 'A_learned.svg', learned, names, 'Learned A epoch {}'.format(epoch))
-    _save_matrix_heatmap(matrix_root / 'A_thresholded.svg', thresholded, names, 'Thresholded A epoch {}'.format(epoch))
-    if gt_np is not None:
-        np.save(matrix_root / 'A_ground_truth.npy', gt_np)
-        _write_matrix_csv(matrix_root / 'A_ground_truth.csv', gt_np, names)
-        _save_matrix_heatmap(matrix_root / 'A_ground_truth.svg', gt_np, names, 'Ground-truth A')
-        diff = learned - gt_np
-        np.save(matrix_root / 'A_minus_ground_truth.npy', diff)
-        _write_matrix_csv(matrix_root / 'A_minus_ground_truth.csv', diff, names)
-        _save_matrix_heatmap(matrix_root / 'A_minus_ground_truth.svg', diff, names, 'A - ground truth epoch {}'.format(epoch))
-        metadata['ground_truth_l1'] = float(np.abs(diff).sum())
-        metadata['ground_truth_l2'] = float(np.sqrt(np.square(diff).sum()))
+    if allowed_edges is not None:
+        np.save(matrix_root / 'configured_allowed_edges.npy', allowed_edges)
+        _write_matrix_csv(
+            matrix_root / 'configured_allowed_edges.csv', allowed_edges, names
+        )
 
     metadata.update({
         'learned_l1': float(np.abs(learned).sum()),

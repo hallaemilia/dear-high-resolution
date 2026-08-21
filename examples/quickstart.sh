@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end smoke walkthrough: synthetic data -> one training step -> evaluate.
+# End-to-end smoke walkthrough: synthetic data -> one training step -> inference.
 # Real Pendulum data will train a meaningful model; this script only proves
 # the pipeline runs, using data/checkpoints written into a temp directory.
 set -euo pipefail
@@ -12,18 +12,25 @@ python examples/generate_synthetic_pendulum.py --output-dir "$WORKDIR/data" --n 
 
 echo "Training one tiny step ..."
 python -m dear_highres.train \
-  --dataset pendulum --labels pend --sup_type l2 \
-  --data_dir "$WORKDIR/data" --image_size 64 \
+  --config configs/pendulum_64.yaml \
+  --data_dir "$WORKDIR/data" \
   --latent_dim 6 --enc_arch resnet18 --enc_fc_size 32 \
   --g_conv_dim 8 --d_conv_dim 8 --dis_fc_size 32 \
   --batch_size 2 --num_workers 0 --n_epochs 1 --max-batches-per-epoch 1 \
   --sample_every_epoch 0 --save_model_every 1 \
   --output-dir "$WORKDIR/run"
 
-echo "Evaluating the resulting checkpoint ..."
-python -m dear_highres.evaluate \
+echo "Reconstructing and generating a paired counterfactual ..."
+python -m dear_highres.reconstruct \
   --checkpoint "$WORKDIR/run/model1.sav" \
-  --output-dir "$WORKDIR/eval" \
-  --n-samples 4
+  --data-dir "$WORKDIR/data" \
+  --output-dir "$WORKDIR/reconstruction" \
+  --n-images 4
 
-echo "Done. Generated images are in $WORKDIR/eval (removed on exit)."
+python -m dear_highres.counterfactuals \
+  --checkpoint "$WORKDIR/run/model1.sav" \
+  --data-dir "$WORKDIR/data" \
+  --output-dir "$WORKDIR/counterfactuals" \
+  --factor angle --value 0.5 --n-images 4
+
+echo "Done. Disposable outputs were written under $WORKDIR and will now be removed."

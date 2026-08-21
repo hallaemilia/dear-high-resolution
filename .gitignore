@@ -15,6 +15,7 @@ env/
 # Data, results, checkpoints (never committed)
 data/
 results/
+runs/
 *.sav
 *.pt
 *.pth

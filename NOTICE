@@ -18,4 +18,6 @@ output-shape fix removing an upstream broadcasting bug; explicit, checkpointed,
 collision-free component-seed derivation; Pendulum and satellite/xView dataset
 loaders; local stdout/CSV/JSON run logging in place of the original's
 optional Weights & Biases integration; and a restructured, installable
-package layout.
+package layout. Version 0.2 adds deterministic causal inference commands,
+versioned metadata-validated checkpoints, explicit legacy conversion, and
+native-size 64/96/128 acceptance tests; see CHANGELOG.md and UPSTREAM.md.

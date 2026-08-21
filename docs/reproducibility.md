@@ -51,14 +51,22 @@ construct — including across resolutions: a 128 px generator builds more
 blocks than a 64 px one, but both leave the outer RNG stream untouched
 (see `tests/test_models.py::ComponentSeedIndependenceTest`).
 
-### `--seed-mode legacy_shared`
+Training also derives a fresh operation seed from
+`(training_noise_seed, global_update, phase, repetition)` with a personalized
+BLAKE2b digest. The coordinates describe semantic operations, never tensor
+shapes. The discriminator and generator phases reset their Torch streams at
+those boundaries, so extra resolution-dependent decoder draws cannot shift
+the next paired phase or batch. The acceptance suite verifies this property by
+placing different-size random draws between identically addressed operations.
+
+### Historical `legacy_shared` provenance
 
 A single global stream, seeded once from `--seed`, drives every component's
 initialization plus data ordering and training noise, with no isolation.
-This reproduces the original (pre-fork) DEAR seeding behavior; resolution
-changes can shift the resulting data order and noise stream relative to a
-differently-shaped run from the same seed. Use this only to reproduce a
-specific historical run that used it.
+This describes original/pre-fork artifacts; resolution changes can shift data
+order and noise. New public training does not expose this mode. Explicitly
+converted legacy checkpoints retain it only as historical provenance before
+the converter marks their component seeds unknown.
 
 ### `--seed-mode explicit_separate`
 
@@ -72,9 +80,19 @@ whatever you provide instead of being derived from one seed.
 `config.json` (full resolved CLI arguments) and `metadata.json` (git commit,
 Python/Torch/CUDA versions, determinism flags) are written to the output
 directory at the start of every run. The same configuration is also embedded
-in every checkpoint's `config` field, so `dear_highres.evaluate` can
-reconstruct the exact model architecture from a checkpoint alone (see
-`docs/checkpoints.md`).
+in every checkpoint for provenance. Inference construction uses the
+checkpoint's canonical architecture, normalization, ordered factors, and graph
+fields rather than trusting that provenance copy (see `docs/checkpoints.md`).
+
+## Deterministic inference comparisons
+
+Reconstruction, sampling, and counterfactual decoding run inside isolated
+Torch RNG contexts and restore the caller's CPU/CUDA/MPS RNG state. For a
+counterfactual pair, the factual and intervened latent values are decoded with
+the same seed. Thus implicit generator noise is paired instead of being a
+source of visual differences. The factual latent is encoded once; an empty
+intervention is an exact clone, while a non-empty SCM intervention uses
+abduction–action–prediction and clamps each requested target exactly.
 
 ## Determinism
 

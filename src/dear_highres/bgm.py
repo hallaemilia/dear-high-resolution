@@ -1,10 +1,11 @@
-"""DEAR's bidirectional generative model: encoder, decoder, causal prior, and
-the joint discriminator that ties them together.
+"""DEAR's bidirectional generative model, derived from xwshen51/DEAR.
+
+This file contains the encoder, decoder, causal prior, and joint discriminator.
+It is modified for component seeds and corrected public inference contracts;
+see ``UPSTREAM.md`` for pinned source lineage.
 """
-import numpy as np
 import torch
 import torch.nn as nn
-import torch.nn.init as init
 
 from .causal_model import SCM
 from .resnet import resnet18, resnet50
@@ -154,7 +155,7 @@ class BGM(nn.Module):
         if self.dec_dist != 'gaussian':
             return self.decoder(z)
         else: #gaussian
-            return self.decoder(z, mu=mean)
+            return self.decoder(z, mean=mean)
 
     def traverse(self, eps, gap=3, n=10):
         dim = self.num_label if self.num_label is not None else self.latent_dim
@@ -181,8 +182,12 @@ class BGM(nn.Module):
             if self.enc_dist == 'gaussian':
                 z_mu, z_logvar = self.encoder(x)
                 z_fake = reparameterize(z_mu, (z_logvar / 2).exp())
+                z_representation = z_mu if infer_mean else z_fake
             else: # deterministic or implicit
                 z_fake = self.encoder(x)
+                # These encoder families have no separate distribution mean;
+                # their representation itself is the supervised prediction.
+                z_representation = z_fake
 
             if 'scm' in self.prior_dist:
                 # in prior
@@ -193,11 +198,8 @@ class BGM(nn.Module):
             x_fake = self.decoder(z)
 
             if 'scm' in self.prior_dist:
-                if self.enc_dist == 'gaussian' and infer_mean:
-                    return z_fake, x_fake, z, z_mu
-                else:
-                    return z_fake, x_fake, z, None
-            return z_fake, x_fake, z_mu
+                return z_fake, x_fake, z, z_representation
+            return z_fake, x_fake, z_representation
 
         # Inference Mode
         elif x is not None and z is None:
@@ -272,22 +274,3 @@ def reparameterize(mu, sigma, std=1):
     assert mu.shape == sigma.shape
     eps = mu.new(mu.shape).normal_(0, std)
     return mu + sigma * eps
-
-def kl_div(mu, logvar):
-    return -0.5 * (1 + logvar - mu.pow(2) - logvar.exp()).sum()
-
-def gaussian_nll(x_mu, x_logvar, x):
-    '''NLL'''
-    sigma_inv = (- x_logvar / 2).exp()
-    return 0.5 * (x_logvar + ((x - x_mu) * sigma_inv).pow(2) + np.log(2*np.pi)).sum()
-
-def kaiming_init(m):
-    if type(m) == nn.Linear or type(m) == nn.Conv2d:
-        # kaiming_uniform_(m.weight)
-        init.kaiming_normal_(m.weight)
-        if m.bias is not None:
-            m.bias.data.fill_(0)
-    elif type(m) == nn.BatchNorm1d or type(m) == nn.BatchNorm2d:
-        m.weight.data.fill_(1)
-        if m.bias is not None:
-            m.bias.data.fill_(0)

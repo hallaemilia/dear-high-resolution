@@ -1,0 +1,10 @@
+include CHANGELOG.md
+include CITATION.cff
+include LICENSE
+include NOTICE
+include README.md
+include UPSTREAM.md
+recursive-include configs *.yaml
+recursive-include docs *.md
+recursive-include examples *.py *.sh
+recursive-include tests *.py

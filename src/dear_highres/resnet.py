@@ -1,5 +1,12 @@
+"""DEAR ResNet encoder, derived from xwshen51/DEAR.
+
+Modified for package integration and batch-size-one-safe training. See
+``UPSTREAM.md`` for pinned source lineage.
+"""
+
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.hub import load_state_dict_from_url
 
 
@@ -11,6 +18,39 @@ model_urls = {
     'resnet34': 'https://download.pytorch.org/models/resnet34-333f7ec4.pth',
     'resnet50': 'https://download.pytorch.org/models/resnet50-19c8e357.pth',
 }
+
+
+class SafeBatchNorm1d(nn.BatchNorm1d):
+    """BatchNorm1d that remains usable for a single training observation.
+
+    PyTorch cannot estimate a variance from a ``[1, C]`` tensor and raises in
+    training mode.  DEAR's encoder uses BatchNorm1d after global pooling, so a
+    legitimate one-image training batch reaches exactly that shape.  For that
+    one degenerate case, use the already-tracked running statistics while
+    retaining affine gradients.  All parameters and buffers are inherited
+    unchanged from ``nn.BatchNorm1d``, preserving existing state-dict keys.
+    """
+
+    def forward(self, input):
+        self._check_input_dim(input)
+        values_per_channel = input.numel() // input.size(1)
+        if self.training and values_per_channel == 1:
+            if self.running_mean is None or self.running_var is None:
+                raise ValueError(
+                    'SafeBatchNorm1d requires running statistics for a '
+                    'single-observation training batch'
+                )
+            return F.batch_norm(
+                input,
+                self.running_mean,
+                self.running_var,
+                self.weight,
+                self.bias,
+                training=False,
+                momentum=0.0,
+                eps=self.eps,
+            )
+        return super().forward(input)
 
 
 def conv3x3(in_planes, out_planes, stride=1, groups=1, dilation=1):
@@ -70,12 +110,12 @@ class ResMLPBlock(nn.Module):
         super().__init__()
         self.fc1 = nn.Sequential(
             nn.Linear(channels, channels),
-            nn.BatchNorm1d(channels),
+            SafeBatchNorm1d(channels),
             nn.ReLU(inplace=True)
         )
         self.fc2 = nn.Sequential(
             nn.Linear(channels, channels),
-            nn.BatchNorm1d(channels),
+            SafeBatchNorm1d(channels),
         )
         self.relu = nn.ReLU(inplace=True)
 
@@ -165,7 +205,7 @@ class ResNet(nn.Module):
         # self.fc = nn.Linear(512 * block.expansion, out_dim)
         self.fc = nn.Sequential(
             nn.Linear(512 * block.expansion, fc_size),
-            nn.BatchNorm1d(fc_size),
+            SafeBatchNorm1d(fc_size),
             nn.ReLU(inplace=True),
             ResMLPBlock(fc_size),
             nn.Linear(fc_size, out_dim)

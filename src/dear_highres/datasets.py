@@ -1,10 +1,11 @@
-"""Dataset loaders for DEAR: Pendulum, satellite/xView, and CelebA.
+"""Dataset loaders for DEAR: Pendulum and preprocessed satellite/xView tiles.
 
 All loaders normalize images to `[-1,1]` (the tanh generator domain) unless
 `normalize_images=False` is passed explicitly for non-training use; see
 `image_domain.py` for the inverse conversion used when saving images.
 `docs/datasets.md` documents the exact directory layout and label format
-each loader expects.
+each loader expects.  Image preprocessing is implemented locally with Pillow
+and Torch so installing torchvision cannot silently change resize semantics.
 """
 import hashlib
 import json
@@ -17,97 +18,111 @@ import torch
 from PIL import Image
 from torch.utils.data import DataLoader
 
-try:
-    from torchvision import datasets, transforms
-except ImportError:
-    datasets = None
-
-    class _Compose:
-        def __init__(self, steps):
-            self.steps = steps
-
-        def __call__(self, image):
-            for step in self.steps:
-                image = step(image)
-            return image
-
-    class _Resize:
-        def __init__(self, size):
-            self.size = size if isinstance(size, tuple) else (size, size)
-
-        def __call__(self, image):
-            return image.resize(self.size[::-1] if len(self.size) == 2 else self.size)
-
-    class _ToTensor:
-        def __call__(self, image):
-            array = np.asarray(image, dtype=np.float32) / 255.0
-            if array.ndim == 2:
-                array = array[:, :, None]
-            return torch.from_numpy(array.transpose(2, 0, 1))
-
-    class _Normalize:
-        def __init__(self, mean, std):
-            self.mean = torch.as_tensor(mean, dtype=torch.float32).view(-1, 1, 1)
-            self.std = torch.as_tensor(std, dtype=torch.float32).view(-1, 1, 1)
-
-        def __call__(self, tensor):
-            return (tensor - self.mean) / self.std
-
-    class _CenterCrop:
-        def __init__(self, size):
-            self.size = int(size)
-
-        def __call__(self, image):
-            width, height = image.size
-            left = (width - self.size) // 2
-            top = (height - self.size) // 2
-            return image.crop((left, top, left + self.size, top + self.size))
-
-    class _Transforms:
-        Compose = _Compose
-        Resize = _Resize
-        ToTensor = _ToTensor
-        Normalize = _Normalize
-        CenterCrop = _CenterCrop
-
-    transforms = _Transforms()
-
-
-if datasets is not None:
-    class ExtractedCelebA(datasets.CelebA):
-        """Use extracted CelebA files without requiring torchvision's original zips.
-
-        `torchvision.datasets.CelebA` verifies the original Google Drive
-        archive files before reading data; this skips that check so
-        already-extracted `img_align_celeba/` + attribute-file layouts work.
-
-        Experimental: CelebA support is inherited from upstream DEAR and was
-        not part of this fork's high-resolution adaptation work (the
-        transform pipeline below always center-crops to 128px regardless of
-        `image_size`). It is not covered by any test in this repository.
-        """
-
-        def _check_integrity(self):
-            return True
-else:
-    ExtractedCelebA = None
-
-
+SUPPORTED_RESOLUTIONS = (64, 96, 128)
 PENDULUM_FACTOR_NAMES = ('angle', 'light', 'shadow_length', 'shadow_position')
+PENDULUM_FACTOR_MIN = (0.0, 48.0, 2.0, 2.0178)
+PENDULUM_FACTOR_MAX = (40.5, 88.5, 14.8639, 14.4211)
+PENDULUM_L2_MEAN = (20.25, 68.25, 6.9928, 8.7982)
+PENDULUM_L2_STD = (11.8357, 11.8357, 2.8422, 2.1776)
+SATELLITE_DEFAULT_FACTOR_NAMES = ('buildings', 'roads', 'cars')
 PENDULUM_MANIFEST_DATASET_PREFIXES = {
     'pendulum-factorial-dataset-v1': 'pendulum-factorial-dataset:',
-    'informal-dear-128px-nested-training-dataset-v1':
-        'informal-dear-128px-nested-training-dataset:',
 }
 
 
-def make_dataloader(args):
-    """Build the training `DataLoader` for `args.dataset`.
+def _validate_public_resolution(image_size):
+    if isinstance(image_size, bool):
+        raise ValueError('image_size must be one of {}, got {!r}'.format(
+            SUPPORTED_RESOLUTIONS, image_size
+        ))
+    try:
+        image_size = int(image_size)
+    except (TypeError, ValueError) as exc:
+        raise ValueError('image_size must be one of {}, got {!r}'.format(
+            SUPPORTED_RESOLUTIONS, image_size
+        )) from exc
+    if image_size not in SUPPORTED_RESOLUTIONS:
+        raise ValueError(
+            'Unsupported public image_size {}; expected one of {}'.format(
+                image_size, SUPPORTED_RESOLUTIONS
+            )
+        )
+    return image_size
+
+
+def _validate_pendulum_factors(values, *, source):
+    values = [float(value) for value in values]
+    if len(values) != len(PENDULUM_FACTOR_NAMES) or not np.isfinite(values).all():
+        raise ValueError('{} must contain four finite Pendulum factors'.format(source))
+    for name, value, minimum, maximum in zip(
+        PENDULUM_FACTOR_NAMES, values, PENDULUM_FACTOR_MIN, PENDULUM_FACTOR_MAX
+    ):
+        if not minimum <= value <= maximum:
+            raise ValueError(
+                '{} factor {}={} is outside [{}, {}]'.format(
+                    source, name, value, minimum, maximum
+                )
+            )
+    return values
+
+
+class _RGBImageTransform:
+    """Convert a Pillow image to CHW float32 with a fixed resize/domain policy.
+
+    Resizing is an exact square resize (aspect ratio is not preserved) using
+    Pillow bilinear interpolation.  Keeping this implementation local avoids
+    torchvision-version-dependent interpolation or antialias defaults.
+    """
+
+    def __init__(self, image_size, *, resize, normalize_images):
+        self.image_size = _validate_public_resolution(image_size)
+        self.resize = bool(resize)
+        self.normalize_images = bool(normalize_images)
+
+    def __call__(self, image):
+        image = image.convert('RGB')
+        if self.resize:
+            resampling = getattr(Image, 'Resampling', Image)
+            image = image.resize(
+                (self.image_size, self.image_size),
+                resample=resampling.BILINEAR,
+            )
+        array = np.asarray(image, dtype=np.float32).copy() / 255.0
+        tensor = torch.from_numpy(array).permute(2, 0, 1).contiguous()
+        if self.normalize_images:
+            tensor = tensor.mul(2.0).sub(1.0)
+        return tensor
+
+
+def _satellite_factor_names(args):
+    configured = getattr(args, 'factor_names', None)
+    if configured in (None, ''):
+        raise ValueError('Satellite loading requires explicit ordered factor_names')
+    if isinstance(configured, str):
+        names = [name.strip() for name in configured.split(',') if name.strip()]
+    else:
+        names = [str(name).strip() for name in configured if str(name).strip()]
+    if not names:
+        raise ValueError('Satellite factor_names must contain at least one CSV column name')
+    if len(set(names)) != len(names):
+        raise ValueError('Satellite factor_names must be unique, got {}'.format(names))
+    return names
+
+
+def make_dataloader(args, *, training=True):
+    """Build a `DataLoader` for `args.dataset`.
 
     Data ordering uses an independent `torch.Generator` seeded from
     `args.data_order_seed` when supplied, isolated from the global torch
-    RNG stream used for training noise (see `seeds.py`).
+    RNG stream used for training noise (see `seeds.py`).  Training loaders
+    shuffle and drop incomplete batches; inference/evaluation loaders use
+    stable file order and retain the final incomplete batch.
     """
+    if training and getattr(args, 'normalize_images', None) is not True:
+        raise ValueError(
+            'Training loaders require normalize_images=true so real images match '
+            'the generator tanh domain [-1,1]'
+        )
     test_loader = None
     train_loader = None
     data_order_generator = None
@@ -117,35 +132,20 @@ def make_dataloader(args):
     data_order_kwargs = (
         {'generator': data_order_generator} if data_order_generator is not None else {}
     )
-    if args.dataset == 'celeba':
-        if ExtractedCelebA is None:
-            raise ImportError('CelebA loading requires torchvision; install it in the DEAR environment.')
-
-        trans_f = transforms.Compose([
-            transforms.CenterCrop(128),
-            transforms.Resize((args.image_size, args.image_size)),
-            transforms.ToTensor(),
-            transforms.Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5))
-        ])
-        train_set = ExtractedCelebA(args.data_dir, split='train', download=False, transform=trans_f)
-        train_loader = torch.utils.data.DataLoader(
-            train_set, batch_size=args.batch_size, shuffle=True, pin_memory=False,
-            drop_last=True, num_workers=args.num_workers, **data_order_kwargs
-        )
-
-    elif 'pendulum' in args.dataset:
+    if args.dataset == 'pendulum':
         train_set = dataload_withlabel(args.data_dir, image_size=args.image_size,
                                        mode='train', sup_prop=args.sup_prop,
                                        normalize_images=args.normalize_images,
                                        strict_native_resolution=getattr(args, 'strict_native_resolution', False),
                                        pendulum_manifest=getattr(args, 'pendulum_manifest', ''))
         train_loader = DataLoader(
-            train_set, batch_size=args.batch_size, shuffle=True, drop_last=True,
+            train_set, batch_size=args.batch_size, shuffle=bool(training),
+            drop_last=bool(training),
             num_workers=args.num_workers, **data_order_kwargs
         )
 
-    elif args.dataset in ('satellite', 'xview', 'xView_1'):
-        attr_names = [name.strip() for name in args.satellite_attrs.split(',') if name.strip()]
+    elif args.dataset == 'satellite':
+        attr_names = _satellite_factor_names(args)
         train_set = SatelliteLabelDataset(
             args.data_dir,
             image_size=args.image_size,
@@ -162,13 +162,25 @@ def make_dataloader(args):
         train_loader = DataLoader(
             train_set,
             batch_size=args.batch_size,
-            shuffle=True,
-            drop_last=True,
+            shuffle=bool(training),
+            drop_last=bool(training),
             num_workers=args.num_workers,
             **data_order_kwargs,
         )
+    else:
+        raise ValueError(
+            'Unsupported dataset {!r}; supported datasets are pendulum and satellite'.format(
+                args.dataset
+            )
+        )
 
     return train_loader, test_loader
+
+
+def make_inference_dataloader(args):
+    """Build the deterministic, non-dropping loader used by inference tools."""
+    loader, _ = make_dataloader(args, training=False)
+    return loader
 
 
 def _read_pendulum_manifest(manifest_path):
@@ -361,7 +373,10 @@ def _manifest_pendulum_examples(manifest_path, root, split, image_size):
 
         loader_factors = sources[source_id].get('loader_factors', {})
         try:
-            label = [float(loader_factors[name]) for name in PENDULUM_FACTOR_NAMES]
+            label = _validate_pendulum_factors(
+                [loader_factors[name] for name in PENDULUM_FACTOR_NAMES],
+                source='Pendulum manifest source_id={!r}'.format(source_id),
+            )
         except (KeyError, TypeError, ValueError) as exc:
             raise ValueError('Invalid loader_factors for Pendulum source_id={!r}'.format(source_id)) from exc
         filename_tokens = image_path.stem.split('_')[1:]
@@ -406,29 +421,56 @@ class dataload_withlabel(torch.utils.data.Dataset):
 
     def __init__(self, root, image_size=64, mode="train", sup_prop=1., num_sample=0,
                  normalize_images=True, strict_native_resolution=False, pendulum_manifest=''):
+        image_size = _validate_public_resolution(image_size)
+        if not 0.0 <= float(sup_prop) <= 1.0:
+            raise ValueError('sup_prop must be between 0 and 1, got {}'.format(sup_prop))
         if pendulum_manifest:
             examples = _manifest_pendulum_examples(pendulum_manifest, root, mode, image_size)
             self.imgs = [path for path, _ in examples]
             self.imglabel = [label for _, label in examples]
         else:
-            root = os.path.join(root, mode)
-            imgs = sorted(os.listdir(root))
-            self.imgs = [os.path.join(root, k) for k in imgs]
-            self.imglabel = [list(map(float, k[:-4].split("_")[1:])) for k in imgs]
+            root = Path(root) / mode
+            if not root.is_dir():
+                raise FileNotFoundError('Pendulum split directory not found: {}'.format(root))
+            paths = sorted(
+                path for path in root.iterdir()
+                if path.is_file() and path.suffix.lower() == '.png'
+            )
+            if not paths:
+                raise ValueError('No Pendulum PNG images found in {}'.format(root))
+            self.imgs = [str(path) for path in paths]
+            self.imglabel = []
+            for path in paths:
+                tokens = path.stem.split('_')[1:]
+                if len(tokens) != len(PENDULUM_FACTOR_NAMES):
+                    raise ValueError(
+                        'Pendulum filename {} must encode exactly four factors in order {}'.format(
+                            path.name, list(PENDULUM_FACTOR_NAMES)
+                        )
+                    )
+                try:
+                    values = [float(token) for token in tokens]
+                except ValueError as exc:
+                    raise ValueError(
+                        'Pendulum filename {} contains a non-numeric factor'.format(path.name)
+                    ) from exc
+                self.imglabel.append(_validate_pendulum_factors(
+                    values, source='Pendulum filename {}'.format(path.name)
+                ))
         if strict_native_resolution and not pendulum_manifest:
             _validate_native_images(self.imgs, image_size)
-        transform_steps = []
-        if not strict_native_resolution:
-            transform_steps.append(transforms.Resize((image_size, image_size)))
-        transform_steps.append(transforms.ToTensor())
-        if normalize_images:
-            transform_steps.append(transforms.Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5)))
-        self.transforms = transforms.Compose(transform_steps)
+        self.transforms = _RGBImageTransform(
+            image_size,
+            resize=not strict_native_resolution,
+            normalize_images=normalize_images,
+        )
         # Fixed seed: which examples carry labels must be reproducible
         # independent of the training seed, since it defines the dataset.
-        np.random.seed(2)
+        rng = np.random.RandomState(2)
         self.n = len(self.imgs)
-        self.available_label_index = np.random.choice(self.n, int(self.n * sup_prop), replace=0)
+        self.available_label_index = set(
+            rng.choice(self.n, int(self.n * float(sup_prop)), replace=False).tolist()
+        )
 
     def __getitem__(self, idx):
         img_path = self.imgs[idx]
@@ -436,9 +478,9 @@ class dataload_withlabel(torch.utils.data.Dataset):
             label = torch.zeros(4).long() - 1
         else:
             label = torch.from_numpy(np.asarray(self.imglabel[idx]))
-        pil_img = Image.open(img_path).convert('RGB')
         label = torch.as_tensor(label).clone().detach()
-        data = self.transforms(pil_img)
+        with Image.open(img_path) as pil_img:
+            data = self.transforms(pil_img)
         return data, label.float()
 
     def __len__(self):
@@ -466,10 +508,12 @@ class SatelliteLabelDataset(torch.utils.data.Dataset):
         expected_label_sha256='',
     ):
         self.root = self._resolve_root(root, label_file)
-        self.image_size = int(image_size)
+        self.image_size = _validate_public_resolution(image_size)
         self.label_file = label_file
-        self.attr_names = attr_names or ['buildings', 'roads', 'cars']
-        self.split = split
+        self.attr_names = list(attr_names or SATELLITE_DEFAULT_FACTOR_NAMES)
+        if not self.attr_names or len(set(self.attr_names)) != len(self.attr_names):
+            raise ValueError('Satellite attr_names must be a non-empty list of unique CSV columns')
+        self.split = str(split).strip().lower()
         self.fully_labelled_only = bool(fully_labelled_only)
         self.require_exact_resolution = bool(require_exact_resolution)
         if not 0.0 <= float(sup_prop) <= 1.0:
@@ -496,13 +540,20 @@ class SatelliteLabelDataset(torch.utils.data.Dataset):
         rows = rows.rename(columns={image_col: 'image_id'}).copy()
         rows['image_id'] = rows['image_id'].astype(str)
 
-        if 'split' in rows.columns:
-            aliases = self._split_aliases(split)
+        if self.split != 'all' and 'split' not in rows.columns:
+            raise ValueError(
+                'Satellite split {!r} was requested, but {} has no split column; '
+                'add a split column or request split="all" explicitly'.format(
+                    self.split, label_path
+                )
+            )
+        if self.split != 'all':
+            aliases = self._split_aliases(self.split)
             selected = rows[rows['split'].astype(str).str.strip().str.lower().isin(aliases)]
             if selected.empty:
                 raise ValueError(
                     'Requested satellite split {!r} has no rows in {}'.format(
-                        split, os.path.join(self.root, label_file)
+                        self.split, os.path.join(self.root, label_file)
                     )
                 )
             rows = selected.reset_index(drop=True)
@@ -541,15 +592,13 @@ class SatelliteLabelDataset(torch.utils.data.Dataset):
         self.available_label_index = set(
             rng.choice(self.n, int(self.n * float(sup_prop)), replace=False).tolist()
         )
-        self._image_index = None
 
     def _transforms(self, normalize_images):
-        steps = [transforms.ToTensor()]
-        if not self.require_exact_resolution:
-            steps.insert(0, transforms.Resize((self.image_size, self.image_size)))
-        if normalize_images:
-            steps.append(transforms.Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5)))
-        return transforms.Compose(steps)
+        return _RGBImageTransform(
+            self.image_size,
+            resize=not self.require_exact_resolution,
+            normalize_images=normalize_images,
+        )
 
     @staticmethod
     def _split_aliases(split):
@@ -572,44 +621,48 @@ class SatelliteLabelDataset(torch.utils.data.Dataset):
     @staticmethod
     def _resolve_root(root, label_file):
         root = os.path.abspath(os.path.expanduser(root))
-        for candidate in (root, os.path.join(root, 'xView_1'), os.path.join(root, 'data', 'xView_1')):
-            if os.path.isfile(os.path.join(candidate, label_file)):
-                return candidate
-        raise FileNotFoundError('Could not find {} under {}'.format(label_file, root))
+        relative = Path(str(label_file))
+        if (
+            relative.is_absolute() or len(relative.parts) != 1
+            or relative.name in ('', '.', '..')
+        ):
+            raise ValueError(
+                'Satellite label_file must be one filename directly under data_dir'
+            )
+        if os.path.isfile(os.path.join(root, label_file)):
+            return root
+        raise FileNotFoundError(
+            'Could not find {} directly under satellite data_dir {}'.format(label_file, root)
+        )
 
     def _resolve_image(self, filename):
-        candidates = [
-            os.path.join(self.root, filename),
-            os.path.join(self.root, 'images', filename),
-            os.path.join(self.root, 'img', filename),
-            os.path.join(self.root, 'imgs', filename),
-            os.path.join(self.root, 'train', filename),
-            os.path.join(self.root, 'tiles', filename),
-        ]
-        for candidate in candidates:
-            if os.path.isfile(candidate):
-                return candidate
-        if self._image_index is None:
-            suffixes = ('.png', '.jpg', '.jpeg', '.tif', '.tiff')
-            self._image_index = {}
-            for current_root, _dirs, files in os.walk(self.root):
-                for file_name in files:
-                    if file_name.lower().endswith(suffixes):
-                        self._image_index[file_name] = os.path.join(current_root, file_name)
-        if filename in self._image_index:
-            return self._image_index[filename]
-        raise FileNotFoundError('Could not find satellite image {} under {}'.format(filename, self.root))
+        image_root = (Path(self.root) / 'images').resolve()
+        relative_path = Path(str(filename))
+        if relative_path.is_absolute():
+            raise ValueError('Satellite image paths must be relative to the images directory')
+        candidate = (image_root / relative_path).resolve()
+        try:
+            candidate.relative_to(image_root)
+        except ValueError as exc:
+            raise ValueError(
+                'Satellite image path escapes the images directory: {}'.format(filename)
+            ) from exc
+        if candidate.is_file():
+            return str(candidate)
+        raise FileNotFoundError(
+            'Could not find satellite image {} at {}'.format(filename, candidate)
+        )
 
     def __getitem__(self, idx):
         row = self.rows.iloc[idx]
-        image = Image.open(self._resolve_image(row['image_id'])).convert('RGB')
-        if self.require_exact_resolution and image.size != (self.image_size, self.image_size):
-            raise ValueError(
-                'Satellite image {} has size {}; expected materialized {}'.format(
-                    row['image_id'], image.size, (self.image_size, self.image_size)
+        with Image.open(self._resolve_image(row['image_id'])) as image:
+            if self.require_exact_resolution and image.size != (self.image_size, self.image_size):
+                raise ValueError(
+                    'Satellite image {} has size {}; expected materialized {}'.format(
+                        row['image_id'], image.size, (self.image_size, self.image_size)
+                    )
                 )
-            )
-        data = self.transforms(image)
+            data = self.transforms(image)
         if idx not in self.available_label_index:
             label = torch.full((len(self.attr_names),), -1.0)
         else:

@@ -1,0 +1,32 @@
+dataset: satellite
+data_dir: data/satellite
+label_file: labels.csv
+satellite_split: train
+satellite_fully_labelled_only: true
+satellite_require_exact_resolution: false
+image_size: 128
+factor_names: [buildings, roads, cars]
+graph:
+  - [0, 1, 1]
+  - [0, 0, 1]
+  - [0, 0, 0]
+architecture_id: dear-highres-sagan-v2
+latent_dim: 50
+enc_arch: resnet
+dec_dist: implicit
+prior: linscm
+sup_prop: 1
+sup_coef: 1
+sup_type: ce
+batch_size: 64
+num_workers: 4
+n_epochs: 350
+seed: 51
+seed_mode: derived
+normalize_images: true
+resize_method: bilinear
+resize_antialias: true
+save_model_every: 5
+sample_every_epoch: 1
+print_every: 500
+save_name: satellite_bcr_dear_linscm_res128

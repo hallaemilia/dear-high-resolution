@@ -4,7 +4,4 @@ torch>=2.0
 numpy>=1.24
 pandas>=1.5
 Pillow>=9.0
-matplotlib>=3.5
-
-# Optional: only required for CelebA loading (experimental, see README).
-# torchvision>=0.15
+PyYAML>=6.0

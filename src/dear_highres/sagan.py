@@ -1,9 +1,10 @@
-"""SAGAN-style generator and discriminator blocks used by DEAR's decoder.
+"""SAGAN blocks derived from xwshen51/DEAR and modified for high resolution.
 
 Block counts and self-attention placement are computed generically from
 `image_size` (see `Generator._resolution_plan` / `Discriminator._resolution_plan`)
-instead of being hard-coded per resolution, so any resolution >= 64 that is a
-multiple of 16 constructs a valid model.
+instead of maintaining duplicated architectures for each of the three public
+resolutions.
+See ``UPSTREAM.md`` for pinned source lineage and the modification ledger.
 """
 import math
 
@@ -26,11 +27,6 @@ def snlinear(in_features, out_features):
 def snconv2d(in_channels, out_channels, kernel_size, stride=1, padding=0, dilation=1, groups=1, bias=True):
     return spectral_norm(nn.Conv2d(in_channels=in_channels, out_channels=out_channels, kernel_size=kernel_size,
                                    stride=stride, padding=padding, dilation=dilation, groups=groups, bias=bias))
-
-def snconvtrans2d(in_channels, out_channels, kernel_size, stride=1, padding=0, output_padding=0, dilation=1, groups=1, bias=True):
-    return spectral_norm(nn.ConvTranspose2d(in_channels=in_channels, out_channels=out_channels, kernel_size=kernel_size, stride=stride,
-                                            padding=padding, output_padding=output_padding, dilation=dilation, groups=groups, bias=bias))
-
 
 class Self_Attn(nn.Module):
     """ Self attention Layer"""
@@ -195,8 +191,8 @@ class Generator(nn.Module):
 
     @staticmethod
     def _resolution_plan(image_size):
-        if image_size < 64 or image_size % 16 != 0:
-            raise ValueError(f"Generator image_size must be >= 64 and divisible by 16, got {image_size}.")
+        if image_size not in (64, 96, 128):
+            raise ValueError(f"Generator image_size must be 64, 96, or 128, got {image_size}.")
         upsample_factor = 2 ** int(math.floor(math.log2(image_size // 4)))
         base_spatial = image_size // upsample_factor
         upsample_steps = int(math.log2(upsample_factor))
@@ -206,14 +202,8 @@ class Generator(nn.Module):
     def _channel_multipliers(image_size, upsample_steps):
         multipliers = [16, 8]
         while len(multipliers) < upsample_steps:
-            remaining = upsample_steps - len(multipliers)
             current = multipliers[-1]
-            if image_size >= 256 and len(multipliers) == 2:
-                next_mult = current
-            elif remaining <= 1:
-                next_mult = max(1, current // 2)
-            else:
-                next_mult = max(1, current // 2)
+            next_mult = max(1, current // 2)
             multipliers.append(next_mult)
         return multipliers[:upsample_steps]
 
@@ -352,8 +342,8 @@ class Discriminator(nn.Module):
 
     @staticmethod
     def _resolution_plan(image_size):
-        if image_size < 64 or image_size % 16 != 0:
-            raise ValueError(f"Discriminator image_size must be >= 64 and divisible by 16, got {image_size}.")
+        if image_size not in (64, 96, 128):
+            raise ValueError(f"Discriminator image_size must be 64, 96, or 128, got {image_size}.")
         down_factor = 2 ** int(math.floor(math.log2(image_size // 4)))
         base_spatial = image_size // down_factor
         down_steps = int(math.log2(down_factor))
@@ -361,10 +351,7 @@ class Discriminator(nn.Module):
 
     @staticmethod
     def _down_multipliers(image_size, down_steps):
-        if image_size >= 256:
-            multipliers = [2, 4, 8, 8, 16, 16]
-        else:
-            multipliers = [2, 4, 8, 16, 16]
+        multipliers = [2, 4, 8, 16, 16]
         while len(multipliers) < down_steps:
             multipliers.append(16)
         return multipliers[:down_steps]
@@ -441,21 +428,3 @@ class Discriminator_MLP(nn.Module):
             return out, f
         else:
             return out
-
-
-class DCDiscriminator(nn.Module):
-    def __init__(self, conv_dim=64, image_size=64, image_channel=3):
-        super().__init__()
-        self.conv = nn.Sequential(
-            nn.Conv2d(image_channel, conv_dim, 5, 2, 2),
-            nn.LeakyReLU(inplace=True),
-            nn.Conv2d(conv_dim, conv_dim * 2, 5, 2, 2),
-            nn.LeakyReLU(inplace=True),
-            nn.Conv2d(conv_dim * 2, conv_dim * 4, 5, 2, 2),
-            nn.LeakyReLU(inplace=True),
-        )
-        self.fc = nn.Linear(conv_dim * 4 * 4 * 4, 1)
-
-    def forward(self, x):
-        x = self.conv(x).view(x.size(0), -1)
-        return self.fc(x)

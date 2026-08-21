@@ -1,12 +1,12 @@
 cff-version: 1.2.0
 message: "If you use this software, please cite it as below, and cite the original DEAR paper for the underlying method."
 title: "dear_highres: High-Resolution DEAR"
-version: 0.1.0
-date-released: 2026-08-17
+version: 0.2.0
+date-released: 2026-08-21
 authors:
   - family-names: Ingolfsdottir
     given-names: Halla Emilia
-url: "https://github.com/hallaemilia/dear_high_resolution"
+url: "https://github.com/hallaemilia/dear-high-resolution"
 license: Apache-2.0
 preferred-citation:
   type: article

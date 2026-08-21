@@ -21,8 +21,12 @@ class PackageImportTest(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_train_and_evaluate_help(self):
-        for module in ('dear_highres.train', 'dear_highres.evaluate'):
+    def test_public_command_help(self):
+        for module in (
+            'dear_highres.train', 'dear_highres.evaluate', 'dear_highres.sample',
+            'dear_highres.reconstruct', 'dear_highres.counterfactuals',
+            'dear_highres.convert_checkpoint',
+        ):
             result = subprocess.run(
                 [sys.executable, '-m', module, '--help'],
                 capture_output=True, text=True, timeout=30,
@@ -67,7 +71,11 @@ class NoLeakedPathsTest(unittest.TestCase):
         # necessarily contains the detection pattern as a string literal.
         hits = []
         pattern = re.compile(r'/Users/[A-Za-z0-9_.-]+|/home/[A-Za-z0-9_.-]+|hallaei')
-        for path in list(SRC_ROOT.rglob('*.py')) + list((REPO_ROOT / 'configs').rglob('*.json')):
+        config_files = [
+            path for path in (REPO_ROOT / 'configs').rglob('*')
+            if path.suffix.lower() in ('.json', '.yaml', '.yml')
+        ]
+        for path in list(SRC_ROOT.rglob('*.py')) + config_files:
             if path.name in ATTRIBUTION_FILES:
                 continue
             text = path.read_text(encoding='utf-8', errors='ignore')
@@ -83,6 +91,33 @@ class NoLeakedPathsTest(unittest.TestCase):
             if path.suffix in ('.sav', '.pt', '.pth', '.ckpt'):
                 suspicious.append(str(path.relative_to(REPO_ROOT)))
         self.assertEqual(suspicious, [])
+
+
+class ReleaseSurfaceTest(unittest.TestCase):
+    def test_only_six_public_yaml_configs_are_shipped(self):
+        configs = sorted((REPO_ROOT / 'configs').glob('*'))
+        self.assertEqual(len(configs), 6)
+        self.assertTrue(all(path.suffix == '.yaml' for path in configs))
+
+    def test_result_assets_and_celeba_code_are_absent(self):
+        self.assertFalse((SRC_ROOT / 'assets').exists())
+        hits = []
+        for path in SRC_ROOT.rglob('*.py'):
+            if re.search(r'celeba', path.read_text(encoding='utf-8'), re.IGNORECASE):
+                hits.append(str(path.relative_to(REPO_ROOT)))
+        self.assertEqual(hits, [])
+
+    def test_release_manifest_covers_public_docs_configs_and_lineage(self):
+        manifest = (REPO_ROOT / 'MANIFEST.in').read_text(encoding='utf-8')
+        pyproject = (REPO_ROOT / 'pyproject.toml').read_text(encoding='utf-8')
+        for required in (
+            'CHANGELOG.md', 'CITATION.cff', 'LICENSE', 'NOTICE', 'README.md',
+            'UPSTREAM.md', 'configs', 'docs', 'examples',
+        ):
+            self.assertIn(required, manifest)
+        self.assertIn('[tool.setuptools.data-files]', pyproject)
+        self.assertIn('share/dear-highres/configs', pyproject)
+        self.assertIn('share/dear-highres/docs', pyproject)
 
 
 if __name__ == '__main__':

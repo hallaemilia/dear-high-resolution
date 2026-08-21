@@ -5,4 +5,4 @@ train at 64/96/128 px on Pendulum and satellite/xView imagery. See the
 package README for attribution, installation, and usage.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

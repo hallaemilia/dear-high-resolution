@@ -24,8 +24,11 @@ def main():
     train_dir = Path(args.output_dir) / 'train'
     train_dir.mkdir(parents=True, exist_ok=True)
     rng = np.random.RandomState(0)
+    factor_ranges = ((0.0, 40.5), (48.0, 88.5), (2.0, 14.8639), (2.0178, 14.4211))
     for i in range(args.n):
-        angle, light, shadow_len, shadow_pos = rng.uniform(0, 40, size=4)
+        angle, light, shadow_len, shadow_pos = [
+            rng.uniform(low, high) for low, high in factor_ranges
+        ]
         pixels = rng.randint(0, 256, size=(args.size, args.size, 3), dtype=np.uint8)
         name = 'ex{}_{:.1f}_{:.1f}_{:.1f}_{:.1f}.png'.format(i, angle, light, shadow_len, shadow_pos)
         Image.fromarray(pixels).save(train_dir / name)

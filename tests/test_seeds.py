@@ -1,12 +1,17 @@
 """Component-seed derivation, collision-freedom, and RNG isolation."""
+import tempfile
 import unittest
 from argparse import Namespace
+from pathlib import Path
 
 import torch
+from PIL import Image
 
+from dear_highres import datasets
 from dear_highres.seeds import (
     COMPONENT_SEED_NAMES,
     derive_component_seed,
+    derive_runtime_seed,
     resolve_component_seeds,
     seeded_torch_rng,
 )
@@ -98,6 +103,46 @@ class SeededTorchRngIsolationTest(unittest.TestCase):
         with seeded_torch_rng(None):
             pass
         self.assertTrue(torch.equal(before, torch.get_rng_state()))
+
+
+class ResolutionIndependentPairingTest(unittest.TestCase):
+    def test_runtime_operation_seed_is_not_shifted_by_resolution_sized_draws(self):
+        paired = []
+        for resolution in (64, 96, 128):
+            torch.manual_seed(derive_runtime_seed(405, 0, 'generator', 0))
+            first_latent = torch.randn(4)
+            torch.randn(resolution * resolution)  # implicit decoder-sized consumption
+            torch.manual_seed(derive_runtime_seed(405, 1, 'generator', 0))
+            second_latent = torch.randn(4)
+            paired.append((first_latent, second_latent))
+        for current in paired[1:]:
+            torch.testing.assert_close(current[0], paired[0][0], rtol=0, atol=0)
+            torch.testing.assert_close(current[1], paired[0][1], rtol=0, atol=0)
+
+    def test_data_order_seed_is_repeatable_and_resolution_independent(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            train_dir = Path(temp_dir) / 'train'
+            train_dir.mkdir()
+            for index in range(8):
+                Image.new('RGB', (128, 128), (index, 0, 0)).save(
+                    train_dir / 'x{}_{}_60_3_4.png'.format(index, index)
+                )
+
+            def order(resolution, seed):
+                args = Namespace(
+                    dataset='pendulum', data_dir=temp_dir, image_size=resolution,
+                    sup_prop=1.0, normalize_images=True,
+                    strict_native_resolution=False, pendulum_manifest='',
+                    batch_size=2, num_workers=0, data_order_seed=seed,
+                )
+                loader, _ = datasets.make_dataloader(args)
+                return [value for _images, labels in loader for value in labels[:, 0].tolist()]
+
+            reference = order(64, 123)
+            self.assertEqual(reference, order(64, 123))
+            self.assertEqual(reference, order(96, 123))
+            self.assertEqual(reference, order(128, 123))
+            self.assertNotEqual(reference, order(64, 124))
 
 
 if __name__ == '__main__':

@@ -1,24 +1,26 @@
-"""DEAR training entry point.
+"""DEAR training entry point, derived from and substantially modifying upstream.
 
-    python -m dear_highres.train --config configs/pendulum_64.json
+    python -m dear_highres.train --config configs/pendulum_64.yaml
 
 CLI flags override values loaded from `--config`. See docs/reproducibility.md
 for seed derivation and docs/checkpoints.md for the checkpoint format.
+See ``UPSTREAM.md`` for pinned xwshen51/DEAR source lineage.
 """
 import argparse
-import json
 import time
 from pathlib import Path
 
 import torch
 import torch.nn.functional as F
-from torch import nn
+from torch import nn, optim
 
 from . import checkpoint as ckpt
+from . import configuration
 from . import datasets
 from . import logging_utils
 from . import seeds as seed_lib
 from .evaluate import run_periodic_evaluation
+from .image_domain import assert_model_domain
 
 
 def str2bool(value):
@@ -36,15 +38,13 @@ def build_argparser():
     parser = argparse.ArgumentParser(description='Disentangled Generative Causal Representation (DEAR)')
 
     parser.add_argument('--config', type=str, default='',
-                        help='JSON file of argument defaults; explicit CLI flags override its values')
+                        help='JSON/YAML file of argument defaults; explicit CLI flags override its values')
 
     # Data settings
-    parser.add_argument('--image_size', type=int, default=64)
-    parser.add_argument('--dataset', type=str, default='pendulum', choices=['celeba', 'pendulum', 'satellite', 'xview', 'xView_1'])
+    parser.add_argument('--image-size', '--image_size', dest='image_size', type=int, default=64)
+    parser.add_argument('--dataset', type=str, default='pendulum', choices=['pendulum', 'satellite'])
     parser.add_argument('--data_dir', type=str, default='', help='data directory')
     parser.add_argument('--label_file', type=str, default='labels.csv', help='label CSV for satellite datasets')
-    parser.add_argument('--satellite_attrs', type=str, default='buildings,roads,cars',
-                        help='comma-separated satellite label columns')
     parser.add_argument('--satellite_split', type=str, default='train',
                         help='satellite split to select when labels.csv contains a split column')
     parser.add_argument('--satellite_fully_labelled_only', type=str2bool, default=False,
@@ -57,6 +57,12 @@ def build_argparser():
                         help='expected SHA-256 for the selected satellite label file')
     parser.add_argument('--normalize_images', type=str2bool, default=True,
                         help='required: normalize real images to the tanh generator domain [-1,1]')
+    parser.add_argument('--resize-method', '--resize_method', dest='resize_method',
+                        choices=['bilinear'], default='bilinear',
+                        help='public preprocessing contract; only explicit RGB bilinear resize is supported')
+    parser.add_argument('--resize-antialias', '--resize_antialias', dest='resize_antialias',
+                        type=str2bool, default=True,
+                        help='recorded preprocessing contract (Pillow bilinear downsizing is antialiased)')
     parser.add_argument('--strict-native-resolution', '--strict_native_resolution',
                         dest='strict_native_resolution', type=str2bool, default=False,
                         help='reject Pendulum PNGs whose native dimensions differ from image_size')
@@ -84,12 +90,10 @@ def build_argparser():
     parser.add_argument('--d_steps_per_iter', type=int, default=1, help='how many D updates per iteration')
     parser.add_argument('--g_steps_per_iter', type=int, default=1, help='how many G updates per iteration')
     parser.add_argument('--n_epochs', type=int, default=1000)
-    parser.add_argument('--start_epoch', type=int, default=1)
     parser.add_argument('--seed', type=int, default=51, help='user-facing training seed (see --seed-mode)')
     parser.add_argument('--seed-mode', '--seed_mode', dest='seed_mode',
-                        choices=seed_lib.SEED_MODES, default='derived',
+                        choices=('derived', 'explicit_separate'), default='derived',
                         help='derived: independent component seeds from --seed (default); '
-                             'legacy_shared: one global stream from --seed; '
                              'explicit_separate: every --<component>-seed flag is required')
     parser.add_argument('--encoder-seed', '--encoder_seed', dest='encoder_seed', type=int,
                         help='only used with --seed-mode explicit_separate')
@@ -112,21 +116,26 @@ def build_argparser():
     parser.add_argument('--sup_coef', type=float, default=1, help='coefficient of the supervised regularizer')
     parser.add_argument('--sup_prop', type=float, default=1, help='proportion of supervised labels')
     parser.add_argument('--sup_type', type=str, default='ce', choices=['ce', 'l2'])
-    parser.add_argument('--labels', type=str, default=None, help='name of the underlying causal structure')
+    parser.add_argument('--factor-names', '--factor_names', dest='factor_names', default=None,
+                        help='ordered comma-separated factors; configs may use a YAML/JSON list')
+    parser.add_argument('--graph', default=None,
+                        help='explicit row-source/column-child 0/1 DAG matrix as JSON; configs may use a matrix')
+    parser.add_argument('--architecture-id', '--architecture_id', dest='architecture_id',
+                        default=configuration.ARCHITECTURE_ID)
 
     # Prior settings
-    parser.add_argument('--prior', type=str, default='linscm', choices=['gaussian', 'uniform', 'linscm', 'nlrscm'],
+    parser.add_argument('--prior', type=str, default='linscm', choices=['linscm', 'nlrscm'],
                         help='latent prior p_z')
 
     # Encoder settings
-    parser.add_argument('--enc_arch', type=str, default='resnet', choices=['resnet', 'resnet18', 'dcgan'],
+    parser.add_argument('--enc_arch', type=str, default='resnet', choices=['resnet', 'resnet18'],
                         help='encoder architecture')
     parser.add_argument('--enc_dist', type=str, default='gaussian', choices=['deterministic', 'gaussian', 'implicit'],
                         help='encoder distribution')
     parser.add_argument('--enc_fc_size', type=int, default=1024, help='number of nodes in fc layer of resnet')
     parser.add_argument('--enc_noise_dim', type=int, default=128)
     # Generator settings (always SAGAN; see bgm.BigDecoder)
-    parser.add_argument('--dec_dist', type=str, default='implicit', choices=['deterministic', 'gaussian', 'implicit'],
+    parser.add_argument('--dec_dist', type=str, default='implicit', choices=['deterministic', 'implicit'],
                         help='generator distribution')
     parser.add_argument('--g_conv_dim', type=int, default=32, help='base number of channels in encoder and generator')
     # Discriminator settings
@@ -140,20 +149,16 @@ def build_argparser():
         help='128 px implementation of the final 8x8 to 4x4 discriminator reduction',
     )
 
-    # Resume
-    parser.add_argument('--resume', type=str, default='',
-                        help='path to a checkpoint to resume from; also allows reusing an existing --output-dir')
-
     # Output and save
     parser.add_argument('--print_every', type=int, default=500)
     parser.add_argument('--sample_every_epoch', type=int, default=1,
                         help='save diagnostic images every N epochs; 0 disables them')
     parser.add_argument('--save_model_every', type=int, default=5)
     parser.add_argument('--keep_periodic_checkpoints', type=str2bool, default=True,
-                        help='retain periodic recovery checkpoints; the terminal checkpoint is always saved')
+                        help='retain periodic checkpoints; the terminal checkpoint is always saved')
     parser.add_argument('--save_name', type=str, default='')
     parser.add_argument('--output-dir', '--output_dir', dest='output_dir', type=str, default='',
-                        help='exact output directory; the run fails if it already exists, unless --resume is set')
+                        help='exact output directory; the run fails if it already exists')
     parser.add_argument('--save_n_samples', type=int, default=64)
     parser.add_argument('--save_n_recons', type=int, default=32)
     parser.add_argument('--nrow', type=int, default=8)
@@ -169,14 +174,24 @@ def parse_args(argv=None):
     pre_parser.add_argument('--config', default='')
     pre_args, _ = pre_parser.parse_known_args(argv)
     if pre_args.config:
-        with open(pre_args.config) as handle:
-            config_values = json.load(handle)
+        config_values = configuration.load_config(pre_args.config)
         valid_dests = {action.dest for action in parser._actions}
         unknown = sorted(set(config_values) - valid_dests)
         if unknown:
             raise ValueError('Unknown keys in {}: {}'.format(pre_args.config, unknown))
         parser.set_defaults(**config_values)
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    for action in parser._actions:
+        if action.choices is None:
+            continue
+        value = getattr(args, action.dest, None)
+        if value not in action.choices:
+            raise ValueError(
+                '{} must be one of {}; got {!r}'.format(
+                    action.dest, tuple(action.choices), value
+                )
+            )
+    return args
 
 
 def validate_image_domain(args):
@@ -185,6 +200,11 @@ def validate_image_domain(args):
             'DEAR training requires --normalize_images true because the '
             'tanh generator emits images in [-1,1].'
         )
+
+
+def validate_scientific_config(args):
+    """Resolve the explicit dataset/factor/graph contract used by all workflows."""
+    return configuration.resolve_scientific_config(args)
 
 
 def resolve_pendulum_manifests(args):
@@ -241,16 +261,56 @@ def seed_training_randomness(seed, fold_numpy_seed=False):
             torch.cuda.manual_seed(seed)
 
 
+def seed_runtime_operation(args, global_update, phase, repetition=0):
+    """Reset one stochastic operation independently of resolution-sized draws."""
+    if getattr(args, 'component_seed_mode', 'legacy_shared') == 'legacy_shared':
+        return None
+    seed = seed_lib.derive_runtime_seed(
+        args.training_noise_seed, int(global_update), phase, int(repetition)
+    )
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+    mps = getattr(torch, 'mps', None)
+    if mps is not None and hasattr(mps, 'manual_seed'):
+        try:
+            mps.manual_seed(seed)
+        except RuntimeError:
+            pass
+    return seed
+
+
 def make_fixed_diagnostic_inputs(args, run_device):
     if args.sample_every_epoch == 0:
-        return None, None, None
-    if args.prior == 'uniform':
-        fixed_noise = torch.rand(args.save_n_samples, args.latent_dim, device=run_device) * 2 - 1
-    else:
-        fixed_noise = torch.randn(args.save_n_samples, args.latent_dim, device=run_device)
-    fixed_unif_noise = torch.rand(1, args.latent_dim, device=run_device) * 2 - 1
+        return None, None
+    fixed_noise = torch.randn(args.save_n_samples, args.latent_dim, device=run_device)
     fixed_zeros = torch.zeros(1, args.latent_dim, device=run_device)
-    return fixed_noise, fixed_unif_noise, fixed_zeros
+    return fixed_noise, fixed_zeros
+
+
+def build_optimizers(model, discriminator, args):
+    """Build the trainer-owned optimizers for the public SCM model stack."""
+    encoder_optimizer = optim.Adam(
+        model.encoder.parameters(), lr=args.lr_e, betas=(args.beta1, args.beta2)
+    )
+    decoder_optimizer = optim.Adam(
+        model.decoder.parameters(), lr=args.lr_g, betas=(args.beta1, args.beta2)
+    )
+    prior_parameters = list(model.prior.parameters())
+    a_optimizer = optim.Adam(prior_parameters[0:1], lr=args.lr_a)
+    prior_optimizer = optim.Adam(
+        prior_parameters[1:], lr=args.lr_p, betas=(args.beta1, args.beta2)
+    )
+    discriminator_optimizer = optim.Adam(
+        discriminator.parameters(), lr=args.lr_d, betas=(args.beta1, args.beta2)
+    )
+    return (
+        encoder_optimizer,
+        decoder_optimizer,
+        discriminator_optimizer,
+        prior_optimizer,
+        a_optimizer,
+    )
 
 
 def resolve_device(name):
@@ -269,7 +329,7 @@ def resolve_device(name):
 def build_save_dir(args, run_name):
     if args.output_dir:
         return str(Path(args.output_dir).expanduser())
-    return './results/{}/{}'.format(args.dataset, run_name)
+    return './runs/{}/{}'.format(args.dataset, run_name)
 
 
 def effective_batches_per_epoch(train_loader, max_batches_per_epoch):
@@ -280,7 +340,7 @@ def effective_batches_per_epoch(train_loader, max_batches_per_epoch):
 
 def get_scale():
     """Min/max of the raw Pendulum training labels, for --sup_type ce normalization."""
-    return torch.Tensor([[0.0000, 48.0000, 2.0000, 2.0178], [40.5000, 88.5000, 14.8639, 14.4211]])
+    return torch.tensor([datasets.PENDULUM_FACTOR_MIN, datasets.PENDULUM_FACTOR_MAX])
 
 
 def get_stats(args):
@@ -291,8 +351,8 @@ def get_stats(args):
         if len(means) != 4 or len(stds) != 4:
             raise RuntimeError('Pendulum L2 statistics were not loaded from the normalization manifest')
         return torch.tensor(means, dtype=torch.float32), torch.tensor(stds, dtype=torch.float32)
-    mm = torch.Tensor([20.2500, 68.2500, 6.9928, 8.7982])
-    ss = torch.Tensor([11.8357, 11.8357, 2.8422, 2.1776])
+    mm = torch.tensor(datasets.PENDULUM_L2_MEAN)
+    ss = torch.tensor(datasets.PENDULUM_L2_STD)
     return mm, ss
 
 
@@ -307,6 +367,7 @@ class TrainingCounters:
 def main(argv=None):
     args = parse_args(argv)
     validate_image_domain(args)
+    factor_names, graph = validate_scientific_config(args)
 
     component_seeds = seed_lib.resolve_component_seeds(args)
     resolve_pendulum_manifests(args)
@@ -316,6 +377,12 @@ def main(argv=None):
         raise ValueError('--max-batches-per-epoch must be non-negative')
     if args.sample_every_epoch < 0:
         raise ValueError('--sample_every_epoch must be non-negative')
+    if args.d_steps_per_iter <= 0:
+        raise ValueError('--d_steps_per_iter must be positive')
+    if args.g_steps_per_iter <= 0:
+        raise ValueError('--g_steps_per_iter must be positive')
+    if args.print_every <= 0:
+        raise ValueError('--print_every must be positive')
     if args.save_model_every <= 0:
         raise ValueError('--save_model_every must be positive')
     if (
@@ -339,19 +406,20 @@ def main(argv=None):
         args.pendulum_l2_means = means.tolist()
         args.pendulum_l2_stds = stds.tolist()
 
-    label_idx, num_label = ckpt.resolve_labels(args)
+    label_idx = list(range(len(factor_names)))
+    num_label = len(label_idx)
 
     if args.save_name:
         run_name = args.save_name
     else:
-        run_name = '{}_dear_{}_{}_sup{}_res{}'.format(
-            args.dataset, args.labels, args.prior, str(args.sup_type), args.image_size
+        run_name = '{}_dear_{}_sup{}_res{}'.format(
+            args.dataset, args.prior, str(args.sup_type), args.image_size
         )
     if 'res{}'.format(args.image_size) not in run_name:
         run_name = '{}_res{}'.format(run_name, args.image_size)
 
     save_dir = build_save_dir(args, run_name)
-    save_path = ckpt.prepare_output_dir(save_dir, resume=bool(args.resume))
+    save_path = ckpt.prepare_output_dir(save_dir)
     save_dir = str(save_path) + '/'
 
     device = resolve_device(args.device)
@@ -369,18 +437,15 @@ def main(argv=None):
 
     logging_utils.write_run_metadata(save_dir, args, device=device)
     log_file_path = Path(save_dir) / 'log.txt'
-    log_file = log_file_path.open('at' if args.resume else 'wt')
+    log_file = log_file_path.open('wt')
 
-    A = ckpt.default_adjacency(args.labels, num_label) if 'scm' in args.prior else None
+    A = configuration.graph_tensor(graph) if 'scm' in args.prior else None
 
     print('Build models...')
     model, discriminator = ckpt.build_model_and_discriminator(args, num_label, A, component_seeds)
     encoder_optimizer, decoder_optimizer, d_optimizer, prior_optimizer, a_optimizer = (
-        ckpt.build_optimizers(model, discriminator, args)
+        build_optimizers(model, discriminator, args)
     )
-
-    if args.resume:
-        ckpt.load_checkpoint(args.resume, model, discriminator)
 
     model = model.to(device)
     discriminator = discriminator.to(device)
@@ -388,10 +453,10 @@ def main(argv=None):
         model = nn.DataParallel(model)
         discriminator = nn.DataParallel(discriminator)
     logging_utils.export_learned_matrices(
-        model, save_dir, 0, args.labels, num_label, args.matrix_threshold, reason='initial'
+        model, save_dir, 0, factor_names, graph, args.matrix_threshold, reason='initial'
     )
 
-    fixed_noise, _fixed_unif_noise, fixed_zeros = make_fixed_diagnostic_inputs(args, device)
+    fixed_noise, fixed_zeros = make_fixed_diagnostic_inputs(args, device)
     if component_seeds is not None:
         # Start the explicit training stream after all setup and diagnostic fixtures.
         seed_training_randomness(training_seed, fold_numpy_seed=True)
@@ -401,7 +466,7 @@ def main(argv=None):
     epoch_csv_path = Path(save_dir) / 'epoch_summary.csv'
     run_start_time = time.perf_counter()
     print('Start training...')
-    for epoch in range(args.start_epoch, args.start_epoch + args.n_epochs):
+    for epoch in range(1, args.n_epochs + 1):
         if device.type == 'cuda':
             torch.cuda.reset_peak_memory_stats(device)
         epoch_start = time.perf_counter()
@@ -420,7 +485,8 @@ def main(argv=None):
                 ),
             )
             logging_utils.export_learned_matrices(
-                model, save_dir, epoch, args.labels, num_label, args.matrix_threshold, reason='checkpoint'
+                model, save_dir, epoch, factor_names, graph, args.matrix_threshold,
+                reason='checkpoint'
             )
         epoch_row = {
             'epoch': epoch,
@@ -440,7 +506,7 @@ def main(argv=None):
             'gpu_memory_allocated_mb', 'gpu_memory_reserved_mb', 'gpu_memory_max_allocated_mb',
         ], epoch_row)
 
-    final_epoch = args.start_epoch + args.n_epochs - 1
+    final_epoch = args.n_epochs
     ckpt.save_checkpoint_atomic(
         save_dir + 'model' + str(final_epoch) + '.sav',
         ckpt.checkpoint_payload(
@@ -450,7 +516,8 @@ def main(argv=None):
     )
     if not args.keep_periodic_checkpoints or final_epoch % args.save_model_every != 0:
         logging_utils.export_learned_matrices(
-            model, save_dir, final_epoch, args.labels, num_label, args.matrix_threshold, reason='final'
+            model, save_dir, final_epoch, factor_names, graph, args.matrix_threshold,
+            reason='final'
         )
     log_file.close()
 
@@ -472,6 +539,8 @@ def train_one_epoch(
             break
         batch_start = time.perf_counter()
         x = x.to(device)
+        if batch_idx == 0:
+            assert_model_domain(x, name='real images')
         sup_flag = (label[:, label_idx] != -1).all(dim=1)
         if sup_flag.sum() > 0:
             label = label[sup_flag, :][:, label_idx].float()
@@ -486,18 +555,19 @@ def train_one_epoch(
         label = label.to(device)
 
         # ================== TRAIN DISCRIMINATOR ================== #
-        for _ in range(args.d_steps_per_iter):
+        for d_step in range(args.d_steps_per_iter):
             discriminator.zero_grad()
 
-            if args.prior == 'uniform':
-                z = torch.rand(x.size(0), args.latent_dim, device=x.device) * 2 - 1
-            else:
-                z = torch.randn(x.size(0), args.latent_dim, device=x.device)
+            seed_runtime_operation(args, counters.global_update, 'discriminator', d_step)
+
+            z = torch.randn(x.size(0), args.latent_dim, device=x.device)
 
             if 'scm' in args.prior:
                 z_fake, x_fake, z, _ = model(x, z)
             else:
                 z_fake, x_fake, _ = model(x, z)
+            if batch_idx == 0 and d_step == 0:
+                assert_model_domain(x_fake, name='generated images')
 
             encoder_score = discriminator(x, z_fake.detach())
             decoder_score = discriminator(x_fake.detach(), z.detach())
@@ -509,11 +579,9 @@ def train_one_epoch(
             loss_d.backward()
             d_optimizer.step()
 
-        for _ in range(args.g_steps_per_iter):
-            if args.prior == 'uniform':
-                z = torch.rand(x.size(0), args.latent_dim, device=x.device) * 2 - 1
-            else:
-                z = torch.randn(x.size(0), args.latent_dim, device=x.device)
+        for g_step in range(args.g_steps_per_iter):
+            seed_runtime_operation(args, counters.global_update, 'generator', g_step)
+            z = torch.randn(x.size(0), args.latent_dim, device=x.device)
             if 'scm' in args.prior:
                 z_fake, x_fake, z, z_fake_mean = model(x, z)
             else:
@@ -620,6 +688,13 @@ def train_one_epoch(
             run_periodic_evaluation(
                 epoch, batch_idx + 1, model, x[:args.save_n_recons], save_dir,
                 fixed_noise=fixed_noise, fixed_zeros=fixed_zeros, nrow=args.nrow, device=device,
+                seed=seed_lib.derive_runtime_seed(
+                    args.training_noise_seed
+                    if getattr(args, 'training_noise_seed', None) is not None
+                    else args.seed,
+                    epoch,
+                    'diagnostics',
+                ),
             )
     return stats
 
